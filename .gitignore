@@ -1,0 +1,23 @@
+# Secrets and per-host state
+.env
+.env.*
+!.env.example
+.deploy.lock
+
+# Local backups / dumps (migrations are source code and stay tracked)
+*.sql
+*.sql.gz
+!app/migrations/*.sql
+
+# Build output
+/app/app
+/app/bin/
+
+# Local verification scratch
+/.verify/
+
+# Editors / OS
+.DS_Store
+.idea/
+.vscode/
+*.swp
