@@ -183,8 +183,12 @@ connects to the server over SSH, checks out the same commit, and runs
 Settings → Environments and add required reviewers there if deploys should
 need approval.
 
+Deploys are off until you set the repository variable `DEPLOY_ENABLED` to
+`true`, so a fork or a repo without a server doesn't fail every CI run.
+
 | Name | Kind | Value |
 |---|---|---|
+| `DEPLOY_ENABLED` | variable | `true` to turn deploys on |
 | `SSH_HOST` | secret | server hostname or IP |
 | `SSH_USER` | secret | `deploy` |
 | `SSH_PRIVATE_KEY` | secret | a key used only by CI, authorized for `deploy` |

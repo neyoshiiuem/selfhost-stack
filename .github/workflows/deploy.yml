@@ -11,7 +11,8 @@ name: Deploy
 #                       authorized_keys (a key used only for CI)
 #     SSH_KNOWN_HOSTS   output of `ssh-keyscan -p <port> <host>`, verified
 #                       against the server's real fingerprint
-#   variables (optional):
+#   variables:
+#     DEPLOY_ENABLED    set to true (repository variable) to turn deploys on
 #     SSH_PORT          default 22
 #     DEPLOY_PATH       checkout location on the server, default /opt/selfhost
 # Add required reviewers / branch restrictions to the environment to gate
@@ -38,7 +39,8 @@ env:
 jobs:
   build:
     name: Build and push image
-    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    # Opt-in: set the repository variable DEPLOY_ENABLED=true once a server exists.
+    if: vars.DEPLOY_ENABLED == 'true' && (github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success')
     runs-on: ubuntu-24.04
     permissions:
       contents: read
