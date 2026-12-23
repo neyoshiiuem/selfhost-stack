@@ -1,0 +1,102 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: Lint (shellcheck, hadolint, actionlint)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: shellcheck
+        # Preinstalled on GitHub's Ubuntu runners.
+        run: |
+          shellcheck --version
+          shellcheck -x -S style scripts/*.sh
+
+      - name: hadolint
+        run: docker run --rm -i hadolint/hadolint:v2.12.0 hadolint - < app/Dockerfile
+
+      - name: actionlint
+        run: docker run --rm -v "$PWD:/repo" -w /repo rhysd/actionlint:1.7.7 -color
+
+  config:
+    name: Validate compose, nginx and Prometheus config
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: docker compose config
+        run: |
+          cp .env.example .env
+          docker compose config --quiet
+          docker compose --profile monitoring config --quiet
+          echo "services: $(docker compose --profile monitoring config --services | tr '\n' ' ')"
+
+      - name: nginx -t
+        # Render the template with the image's own entrypoint and test the
+        # result against a throwaway self-signed certificate. --add-host makes
+        # the "app" upstream resolvable outside the compose network.
+        run: |
+          mkdir -p "$RUNNER_TEMP/tls"
+          openssl req -x509 -nodes -newkey rsa:2048 -days 1 -subj "/CN=example.com" \
+            -keyout "$RUNNER_TEMP/tls/privkey.pem" -out "$RUNNER_TEMP/tls/fullchain.pem"
+          chmod 644 "$RUNNER_TEMP/tls/"*.pem
+          image=$(docker compose config --images | grep nginx-unprivileged)
+          docker run --rm \
+            -e DOMAIN=example.com \
+            --add-host app:127.0.0.1 \
+            -v "$PWD/nginx/nginx.conf:/etc/nginx/nginx.conf:ro" \
+            -v "$PWD/nginx/templates:/etc/nginx/templates:ro" \
+            -v "$PWD/nginx/snippets:/etc/nginx/snippets:ro" \
+            -v "$RUNNER_TEMP/tls:/etc/nginx/tls:ro" \
+            "$image" nginx -t
+
+      - name: promtool check config
+        run: |
+          docker run --rm --entrypoint promtool \
+            -v "$PWD/monitoring/prometheus:/cfg:ro" \
+            prom/prometheus:v3.5.0 check config /cfg/prometheus.yml
+
+  app:
+    name: App (vet, test, build image)
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: app
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: app/go.mod
+          cache-dependency-path: app/go.sum
+
+      - name: gofmt
+        run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
+
+      - name: go vet
+        run: go vet ./...
+
+      - name: go test
+        run: go test -race -count=1 ./...
+
+      - name: docker build
+        run: docker build --build-arg VERSION=ci -t selfhost-app:ci .
+
+      - name: image runs as non-root
+        run: |
+          user=$(docker image inspect -f '{{.Config.User}}' selfhost-app:ci)
+          echo "image user: $user"
+          [ -n "$user" ] && [ "$user" != "root" ] && [ "$user" != "0" ]
