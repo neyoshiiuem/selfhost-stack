@@ -1,0 +1,66 @@
+# Rendered to /etc/nginx/conf.d/default.conf by the nginx image entrypoint
+# (replacing the image's stock default.conf) with envsubst. Only variables present
+# in the container environment are substituted (here: DOMAIN), so nginx's own
+# $variables are left untouched.
+
+upstream app_backend {
+    # "resolve" (open-source nginx >= 1.27.3) re-resolves the service name
+    # using the resolver in nginx.conf, so scaled replicas join automatically.
+    zone app_backend 1m;
+    server app:8080 resolve max_fails=1 fail_timeout=5s;
+    keepalive 32;
+}
+
+# Plain HTTP: ACME challenges, the container healthcheck, and redirects.
+server {
+    listen 8080 default_server;
+    server_name _;
+
+    location /.well-known/acme-challenge/ {
+        root /var/www/certbot;
+        default_type text/plain;
+    }
+
+    location = /nginx-health {
+        access_log off;
+        allow 127.0.0.1;
+        deny all;
+        default_type text/plain;
+        return 200 "ok\n";
+    }
+
+    location / {
+        return 301 https://${DOMAIN}$request_uri;
+    }
+}
+
+# Reject TLS requests for unknown hostnames instead of serving the app's cert.
+server {
+    listen 8443 ssl default_server;
+    ssl_reject_handshake on;
+}
+
+server {
+    listen 8443 ssl;
+    http2 on;
+    server_name ${DOMAIN};
+
+    include /etc/nginx/snippets/tls.conf;
+    include /etc/nginx/snippets/security-headers.conf;
+
+    limit_conn conn_per_ip 50;
+
+    # Internal-only endpoints are scraped/probed on the Docker network.
+    location = /metrics { return 404; }
+    location = /readyz  { return 404; }
+
+    location = /healthz {
+        access_log off;
+        include /etc/nginx/snippets/proxy.conf;
+    }
+
+    location / {
+        limit_req zone=per_ip burst=40 nodelay;
+        include /etc/nginx/snippets/proxy.conf;
+    }
+}

@@ -1,0 +1,336 @@
+# Single-VPS production stack. Copy .env.example to .env and fill it in first.
+#
+#   docker compose up -d                          # core: nginx, app, postgres, redis, certbot
+#   docker compose --profile monitoring up -d     # + prometheus, grafana, node-exporter, cadvisor
+#
+# Networks:
+#   edge        public-facing bridge; only nginx publishes ports to the internet
+#   app_net     internal: nginx <-> app (and prometheus scraping the app)
+#   data        internal: app <-> postgres/redis; no route to the internet
+#   monitoring  internal: prometheus <-> exporters, grafana
+
+name: ${COMPOSE_PROJECT_NAME:-selfhost}
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+x-hardening: &hardening
+  security_opt:
+    - no-new-privileges:true
+  cap_drop:
+    - ALL
+
+services:
+  nginx:
+    # Unprivileged variant runs as UID 101 and listens on 8080/8443 inside the
+    # container; the host's 80/443 are mapped onto those.
+    image: nginxinc/nginx-unprivileged:1.28-alpine
+    <<: *hardening
+    restart: unless-stopped
+    depends_on:
+      app:
+        condition: service_healthy
+    ports:
+      - "80:8080"
+      - "443:8443"
+    environment:
+      DOMAIN: ${DOMAIN:?set DOMAIN in .env}
+    # Re-read certificates periodically so renewed certs are picked up without
+    # a manual reload. The official entrypoint still renders the templates.
+    command:
+      - /bin/sh
+      - -c
+      - |
+        (while :; do sleep 6h; nginx -s reload; done) &
+        exec /docker-entrypoint.sh nginx -g 'daemon off;'
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./nginx/templates:/etc/nginx/templates:ro
+      - ./nginx/snippets:/etc/nginx/snippets:ro
+      - tls:/etc/nginx/tls:ro
+      - acme-webroot:/var/www/certbot:ro
+    networks:
+      - edge
+      - app_net
+    healthcheck:
+      # /nginx-health is answered by nginx itself on the plain-HTTP listener.
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8080/nginx-health || exit 1"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+    deploy:
+      resources:
+        limits:
+          cpus: "0.50"
+          memory: 128M
+    logging: *logging
+
+  certbot:
+    # Exception to the non-root rule: certbot must own /etc/letsencrypt. It
+    # never publishes a port in this mode (webroot renewals through nginx).
+    image: certbot/certbot:v4.0.0
+    # No healthcheck: this is a sleep/renew loop with nothing to probe; renewal
+    # failures show up in `docker compose logs certbot`.
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        trap exit TERM
+        while :; do
+          certbot renew --webroot -w /var/www/certbot --quiet \
+            --deploy-hook /hooks/certbot-deploy-hook.sh
+          sleep 12h & wait $${!}
+        done
+    volumes:
+      - letsencrypt:/etc/letsencrypt
+      - acme-webroot:/var/www/certbot
+      - tls:/tls
+      - ./scripts/certbot-deploy-hook.sh:/hooks/certbot-deploy-hook.sh:ro
+    networks:
+      - edge
+    deploy:
+      resources:
+        limits:
+          cpus: "0.25"
+          memory: 128M
+    logging: *logging
+
+  app:
+    image: ${APP_IMAGE:?set APP_IMAGE in .env}:${APP_TAG:-latest}
+    build:
+      context: ./app
+    <<: *hardening
+    read_only: true
+    restart: unless-stopped
+    # No container_name and no host ports: deploy.sh scales this service to
+    # two replicas during a rollout, and nginx reaches it by service name.
+    environment:
+      PORT: "8080"
+      DATABASE_URL: postgres://${POSTGRES_USER:?}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:?}?sslmode=disable
+      REDIS_URL: redis://:${REDIS_PASSWORD:?set REDIS_PASSWORD in .env}@redis:6379/0
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - app_net
+      - data
+    healthcheck:
+      test: ["CMD", "/app", "healthcheck"]
+      interval: 10s
+      timeout: 3s
+      start_period: 10s
+      retries: 3
+    stop_grace_period: 25s
+    deploy:
+      resources:
+        limits:
+          cpus: "1.00"
+          memory: 256M
+    logging: *logging
+
+  postgres:
+    image: postgres:17-alpine
+    <<: *hardening
+    # Run the server directly as the image's postgres user instead of letting
+    # the entrypoint start as root and drop privileges.
+    user: postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:?set POSTGRES_USER in .env}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?}
+      POSTGRES_DB: ${POSTGRES_DB:?set POSTGRES_DB in .env}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    networks:
+      - data
+    shm_size: 128m
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 10s
+      timeout: 5s
+      start_period: 20s
+      retries: 5
+    stop_grace_period: 60s
+    deploy:
+      resources:
+        limits:
+          cpus: "1.00"
+          memory: 512M
+    logging: *logging
+
+  redis:
+    image: redis:7.4-alpine
+    <<: *hardening
+    user: redis
+    restart: unless-stopped
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?}
+      # redis-cli reads this, so the healthcheck needs no -a flag.
+      REDISCLI_AUTH: ${REDIS_PASSWORD:?}
+    command:
+      - /bin/sh
+      - -c
+      - >-
+        exec redis-server
+        --requirepass "$${REDIS_PASSWORD}"
+        --appendonly yes
+        --maxmemory 96mb
+        --maxmemory-policy allkeys-lru
+    volumes:
+      - redisdata:/data
+    networks:
+      - data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    deploy:
+      resources:
+        limits:
+          cpus: "0.50"
+          memory: 128M
+    logging: *logging
+
+  # ---------------------------------------------------------------- monitoring
+
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    profiles: [monitoring]
+    <<: *hardening
+    restart: unless-stopped
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=15d
+      - --storage.tsdb.retention.size=2GB
+    volumes:
+      - ./monitoring/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+    networks:
+      - monitoring
+      - app_net
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:9090/-/ready"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+    deploy:
+      resources:
+        limits:
+          cpus: "0.50"
+          memory: 512M
+    logging: *logging
+
+  grafana:
+    image: grafana/grafana:12.0.2
+    profiles: [monitoring]
+    <<: *hardening
+    restart: unless-stopped
+    depends_on:
+      prometheus:
+        condition: service_healthy
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?set GRAFANA_ADMIN_PASSWORD in .env}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+    # Bound to loopback only: reach it with `ssh -L 3000:127.0.0.1:3000 deploy@host`.
+    ports:
+      - "127.0.0.1:3000:3000"
+    volumes:
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana-data:/var/lib/grafana
+    networks:
+      - monitoring
+      - edge
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:3000/api/health || exit 1"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+    deploy:
+      resources:
+        limits:
+          cpus: "0.50"
+          memory: 256M
+    logging: *logging
+
+  node-exporter:
+    image: prom/node-exporter:v1.9.1
+    profiles: [monitoring]
+    <<: *hardening
+    restart: unless-stopped
+    pid: host
+    command:
+      - --path.rootfs=/host
+    volumes:
+      - /:/host:ro,rslave
+    networks:
+      - monitoring
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:9100/metrics"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    deploy:
+      resources:
+        limits:
+          cpus: "0.25"
+          memory: 64M
+    logging: *logging
+
+  cadvisor:
+    # Exception to the non-root rule: cAdvisor reads cgroups and the Docker
+    # state directory, which requires root and privileged mode.
+    image: gcr.io/cadvisor/cadvisor:v0.49.1
+    profiles: [monitoring]
+    restart: unless-stopped
+    privileged: true
+    # The image ships its own HEALTHCHECK (wget /healthz), inherited here.
+    devices:
+      - /dev/kmsg
+    command:
+      - --docker_only=true
+      - --housekeeping_interval=30s
+    volumes:
+      - /:/rootfs:ro
+      - /var/run:/var/run:ro
+      - /sys:/sys:ro
+      - /var/lib/docker/:/var/lib/docker:ro
+      - /dev/disk/:/dev/disk:ro
+    networks:
+      - monitoring
+    deploy:
+      resources:
+        limits:
+          cpus: "0.50"
+          memory: 256M
+    logging: *logging
+
+networks:
+  edge: {}
+  app_net:
+    internal: true
+  data:
+    internal: true
+  monitoring:
+    internal: true
+
+volumes:
+  pgdata:
+  redisdata:
+  letsencrypt:
+  tls:
+  acme-webroot:
+  prometheus-data:
+  grafana-data:
