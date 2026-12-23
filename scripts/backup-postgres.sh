@@ -24,7 +24,11 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 log() { printf '%s [backup] %s\n' "$(date -u +%FT%TZ)" "$*" >&2; }
 die() { log "ERROR: $*"; exit 1; }
 
-env_get() { [[ -f .env ]] && grep -E "^$1=" .env | tail -n1 | cut -d= -f2- || true; }
+env_get() {
+  if [[ -f .env ]]; then
+    grep -E "^$1=" .env | tail -n1 | cut -d= -f2- || true
+  fi
+}
 setting() {
   # Environment wins over .env, .env wins over the default.
   local key=$1 default=$2 val

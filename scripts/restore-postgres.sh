@@ -21,7 +21,11 @@ confirm=${2:-}
 tmpdir=$(mktemp -d)
 trap 'rm -rf "$tmpdir"' EXIT
 
-env_get() { [[ -f .env ]] && grep -E "^$1=" .env | tail -n1 | cut -d= -f2- || true; }
+env_get() {
+  if [[ -f .env ]]; then
+    grep -E "^$1=" .env | tail -n1 | cut -d= -f2- || true
+  fi
+}
 
 if [[ -f $src ]]; then
   dump=$src
